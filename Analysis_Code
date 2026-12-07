@@ -1,0 +1,497 @@
+# ==============================================================================
+# Repeated-measures ANOVA: Language (3) x Condition (4), within-subject design
+#
+# Input  : data/Supplementary_Data.xlsx, sheet "Raw data_condition"
+#          One row per participant x language x condition, with columns:
+#            Subject    anonymised participant code
+#            Language   Cantonese / Mandarin / English
+#            Condition  Cd1, Cd2, Cd3, Cd4
+#            plus one column per measure, named exactly as in `measures` below
+# Output : ANOVA_output/  (Excel files, see section 7)
+#
+# How to run:
+#   1. Set the working directory to the repository folder (the one that
+#      contains this script and the "data" folder). In RStudio:
+#      Session > Set Working Directory > To Source File Location,
+#      or run setwd("path/to/repository").
+#   2. Run the whole script, e.g. source("rm_anova_language_condition.R").
+#
+# Required packages: readxl, dplyr, tidyr, writexl, ez
+# The R version and package versions used for each run are saved to
+# ANOVA_output/sessionInfo.txt.
+# ==============================================================================
+
+# ===============================
+# 0. PACKAGES
+# ===============================
+required_pkgs <- c("readxl", "dplyr", "tidyr", "writexl", "ez")
+missing_pkgs  <- setdiff(required_pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) {
+  stop("Please install the missing package(s) first: install.packages(c(",
+       paste0('"', missing_pkgs, '"', collapse = ", "), "))")
+}
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(writexl)
+library(ez)
+
+# Make sure filter() is dplyr's, not stats::filter
+filter <- dplyr::filter
+
+# ===============================
+# 1. SETTINGS
+# ===============================
+# All paths are relative to the repository folder (see "How to run" above)
+input_file    <- file.path("data", "Supplementary_Data.xlsx")
+input_sheet   <- "Raw data_condition"
+output_folder <- "ANOVA_output"
+
+# Sphericity decision rule (applied to the one "reported" row per effect;
+# all four correction rows are also exported in full, see section 7):
+#   - correct only if Mauchly's p < sphericity_alpha
+#   - use Greenhouse-Geisser if its epsilon < gg_hf_cutoff, otherwise Huynh-Feldt
+sphericity_alpha <- 0.05
+gg_hf_cutoff     <- 0.75
+
+# Measures to analyse (column names in the input file)
+measures <- c(
+  "Absolute pitch deviation",
+  "Relative pitch deviation",
+  "Pitch contour errors",
+  "Pitch interval errors",
+  "Absolute duration difference",
+  "Relative duration difference",
+  "Time errors"
+)
+# Measures converted to absolute values before the ANOVA
+# (no change if the column already contains absolute values)
+abs_measures <- "Absolute pitch deviation"
+
+if (!file.exists(input_file)) {
+  stop("Input file not found: ", input_file,
+       "\nCurrent working directory: ", getwd(),
+       "\nSet the working directory to the folder that contains the 'data' folder.")
+}
+if (!input_sheet %in% excel_sheets(input_file)) {
+  stop("Sheet '", input_sheet, "' not found in ", input_file,
+       ". Available sheets: ", paste(excel_sheets(input_file), collapse = ", "))
+}
+dir.create(output_folder, showWarnings = FALSE, recursive = TRUE)
+
+# ===============================
+# 2. LOAD DATA
+# ===============================
+raw_df <- read_excel(input_file, sheet = input_sheet)
+
+missing_cols <- setdiff(c("Subject", "Language", "Condition", measures), colnames(raw_df))
+if (length(missing_cols) > 0) {
+  stop("Column(s) not found in the input file: ", paste(missing_cols, collapse = ", "))
+}
+
+condition_df <- raw_df %>%
+  filter(Condition %in% c("Cd1", "Cd2", "Cd3", "Cd4")) %>%
+  mutate(
+    Subject   = factor(Subject),
+    Language  = factor(Language),
+    Condition = factor(Condition)
+  )
+
+# ===============================
+# 3. HELPER: ANOVA tables with sphericity tests and corrections
+#
+# Takes an ezANOVA result and recomputes:
+#   * Mauchly's test, using Box's (1949) chi-square approximation:
+#       p = DFn, chi = -((N - 1) - (2p^2 + p + 2) / (6p)) * ln(W),
+#       df = p(p + 1)/2 - 1, p-value = chi-square tail probability.
+#     (Some packages, e.g. car, add a higher-order correction term, so their
+#     Mauchly p-values can differ slightly from the ones here.)
+#   * Epsilons: Greenhouse-Geisser from ez; Huynh-Feldt capped at 1;
+#     lower bound = 1 / DFn.
+#   * For each correction, F is unchanged, df = df * epsilon (effect and error),
+#     p is recomputed from F with the corrected df, and
+#     partial eta^2 = SS effect / (SS effect + SS error).
+#
+# Returns:
+#   $all_corrections  one row per effect x correction
+#                     (sphericity assumed, GG, HF, lower bound)
+#   $mauchly          one row per effect with > 1 df (NULL if none)
+#   $report           one row per effect, with the decision rule applied
+# ===============================
+rm_anova_tables <- function(ez_out, n_subj,
+                            alpha = sphericity_alpha, cutoff = gg_hf_cutoff) {
+  aov_df <- ez_out$ANOVA
+  aov_df <- aov_df[aov_df$Effect != "(Intercept)", , drop = FALSE]
+  mau    <- ez_out$`Mauchly's Test for Sphericity`
+  sph    <- ez_out$`Sphericity Corrections`
+
+  corr_rows <- list(); mau_rows <- list(); rep_rows <- list()
+
+  for (i in seq_len(nrow(aov_df))) {
+    ef  <- as.character(aov_df$Effect[i])
+    dfn <- aov_df$DFn[i];  dfd <- aov_df$DFd[i]
+    ssn <- aov_df$SSn[i];  ssd <- aov_df$SSd[i]
+    Fv  <- aov_df$F[i]
+
+    W <- chi <- mdf <- mp <- NA_real_
+    gg <- hf <- if (dfn == 1) 1 else NA_real_   # 1-df effects: sphericity is automatic
+
+    if (dfn > 1 && !is.null(mau) && !is.null(sph)) {
+      m_idx <- which(as.character(mau$Effect) == ef)
+      s_idx <- which(as.character(sph$Effect) == ef)
+      if (length(m_idx) == 1 && length(s_idx) == 1) {
+        W   <- mau$W[m_idx]
+        p   <- dfn
+        chi <- -((n_subj - 1) - (2 * p^2 + p + 2) / (6 * p)) * log(W)
+        mdf <- p * (p + 1) / 2 - 1
+        mp  <- pchisq(chi, mdf, lower.tail = FALSE)
+        gg  <- min(1, sph$GGe[s_idx])
+        hf  <- min(1, sph$HFe[s_idx])
+      }
+    }
+    lb <- 1 / dfn
+
+    mk <- function(label, eps) {
+      data.frame(
+        Effect = ef, Correction = label, Epsilon = eps,
+        SS = ssn, df = dfn * eps, MS = ssn / (dfn * eps),
+        F = Fv, p = pf(Fv, dfn * eps, dfd * eps, lower.tail = FALSE),
+        eta2_p = ssn / (ssn + ssd),
+        Error_SS = ssd, Error_df = dfd * eps, Error_MS = ssd / (dfd * eps),
+        stringsAsFactors = FALSE
+      )
+    }
+    corr_rows[[i]] <- rbind(mk("Sphericity Assumed", 1),
+                            mk("Greenhouse-Geisser", gg),
+                            mk("Huynh-Feldt",        hf),
+                            mk("Lower-bound",        lb))
+
+    if (!is.na(W)) {
+      mau_rows[[length(mau_rows) + 1]] <- data.frame(
+        Effect = ef, W = W, Chi_square = chi, df = mdf, p = mp,
+        GG_epsilon = gg, HF_epsilon = hf, LB_epsilon = lb,
+        stringsAsFactors = FALSE
+      )
+    }
+
+    # Decision rule: correct only if Mauchly's test is significant
+    corr <- "none"; eps_used <- 1
+    if (!is.na(mp) && mp < alpha) {
+      if (gg < cutoff) { corr <- "GG"; eps_used <- gg } else { corr <- "HF"; eps_used <- hf }
+    }
+    rep_rows[[i]] <- data.frame(
+      Effect = ef,
+      DFn = dfn * eps_used, DFd = dfd * eps_used,
+      SSn = ssn, SSd = ssd, F = Fv,
+      p = aov_df$p[i],                       # uncorrected p
+      eta2_p = ssn / (ssn + ssd),
+      correction_applied = if (corr == "none") "none" else paste0(corr, " (eps=", round(eps_used, 3), ")"),
+      p_report = pf(Fv, dfn * eps_used, dfd * eps_used, lower.tail = FALSE),  # p after correction
+      stringsAsFactors = FALSE
+    )
+  }
+
+  list(
+    all_corrections = bind_rows(corr_rows),
+    mauchly         = if (length(mau_rows) > 0) bind_rows(mau_rows) else NULL,
+    report          = bind_rows(rep_rows)
+  )
+}
+
+# ===============================
+# 4. HELPER: one-way repeated-measures ANOVA for a single slice
+# Used for simple main effects: the one-way ANOVA is re-run separately for each
+# slice (e.g. Condition within each Language), so each slice gets its own
+# Mauchly test, sphericity correction, F-test, and partial eta^2.
+# ===============================
+run_slice_anova <- function(df_slice, dv_label, within_factor) {
+  ez_out <- tryCatch(
+    eval(bquote(ezANOVA(
+      data     = df_slice,
+      dv       = Value,
+      wid      = Subject,
+      within   = .(as.symbol(within_factor)),
+      type     = 3,
+      detailed = TRUE
+    ))),
+    error = function(e) {
+      cat("    [WARNING] ezANOVA failed for slice:", dv_label, "-", conditionMessage(e), "\n")
+      return(NULL)
+    }
+  )
+  if (is.null(ez_out)) return(NULL)
+
+  tabs <- rm_anova_tables(ez_out, n_subj = nlevels(droplevels(df_slice$Subject)))
+  list(anova = tabs$report, mauchly = tabs$mauchly)
+}
+
+# ===============================
+# 5. HELPER: Bonferroni-corrected pairwise comparisons
+# For each pair of levels (group1 - group2), a paired t-test on the participants'
+# difference scores: mean difference, SE = SD(diff) / sqrt(n), t with n - 1 df.
+# p is multiplied by the number of pairs in the family (Bonferroni, capped at 1);
+# the CI uses the Bonferroni-adjusted critical t, qt(1 - alpha / (2m), n - 1).
+# If the data still contain the other factor (no-interaction branch), each
+# participant's scores are first averaged over it.
+# ===============================
+bonferroni_pairwise <- function(df, factor_name, alpha = 0.05) {
+  lv   <- levels(droplevels(df[[factor_name]]))
+  wide <- df %>%
+    group_by(Subject, level = .data[[factor_name]]) %>%
+    summarise(Value = mean(Value), .groups = "drop") %>%
+    pivot_wider(names_from = level, values_from = Value)
+  pairs <- combn(lv, 2, simplify = FALSE)
+  m     <- length(pairs)
+  res <- bind_rows(lapply(pairs, function(pr) {
+    d      <- wide[[pr[1]]] - wide[[pr[2]]]
+    d      <- d[!is.na(d)]
+    n      <- length(d)
+    md     <- mean(d)
+    se     <- sd(d) / sqrt(n)
+    t_val  <- md / se
+    p_raw  <- 2 * pt(abs(t_val), n - 1, lower.tail = FALSE)
+    t_crit <- qt(1 - alpha / (2 * m), n - 1)
+    data.frame(group1 = pr[1], group2 = pr[2], n = n,
+               mean_diff = md, SE = se, statistic = t_val, df = n - 1,
+               p = p_raw, p.adj = min(1, p_raw * m),
+               CI_low = md - t_crit * se, CI_upper = md + t_crit * se,
+               stringsAsFactors = FALSE)
+  }))
+  res$p.adj.signif <- ifelse(res$p.adj < 0.001, "***",
+                             ifelse(res$p.adj < 0.01,  "**",
+                                    ifelse(res$p.adj < 0.05,  "*", "ns")))
+  res
+}
+
+# ===============================
+# 6. MAIN LOOP (one pass per measure)
+# ===============================
+# Output containers
+all_corrections_list <- list()   # every effect x correction
+anova_list           <- list()   # one row per effect, decision rule applied
+mauchly_omnibus_list <- list()
+descriptive_list     <- list()
+
+# Interaction significant: simple main effects
+simple_ftest_list         <- list()
+simple_mauchly_list       <- list()
+simple_pairwise_cond_list <- list()
+simple_pairwise_lang_list <- list()
+
+# Interaction not significant: marginal main effects
+main_pairwise_cond_list   <- list()
+main_pairwise_lang_list   <- list()
+
+n_cells <- nlevels(condition_df$Language) * nlevels(condition_df$Condition)
+
+for (dv in measures) {
+  cat("\n========== Processing:", dv, "==========\n")
+
+  # ----- subset and clean -----
+  df_sub <- condition_df %>%
+    select(Subject, Language, Condition, all_of(dv)) %>%
+    rename(Value = all_of(dv)) %>%
+    mutate(Value = as.numeric(Value))
+
+  if (dv %in% abs_measures) {
+    df_sub <- df_sub %>% mutate(Value = abs(Value))
+  }
+
+  # ----- listwise deletion: keep only participants with all cells -----
+  dup_n <- df_sub %>% count(Subject, Language, Condition) %>% filter(n > 1) %>% nrow()
+  if (dup_n > 0) {
+    warning(dv, ": ", dup_n, " Subject x Language x Condition cells have more than one row; ",
+            "ezANOVA will average them.")
+  }
+  complete_ids <- df_sub %>%
+    group_by(Subject) %>%
+    summarise(ok = n_distinct(paste(Language, Condition)[!is.na(Value)]) == n_cells,
+              .groups = "drop") %>%
+    filter(ok) %>%
+    pull(Subject)
+  dropped <- setdiff(as.character(unique(df_sub$Subject)), as.character(complete_ids))
+  if (length(dropped) > 0) {
+    cat("  Excluded (incomplete cells):", paste(dropped, collapse = ", "), "\n")
+  }
+  df_sub <- df_sub %>% filter(Subject %in% complete_ids) %>% droplevels()
+  n_subj <- nlevels(df_sub$Subject)
+  cat("  N participants analysed:", n_subj, "\n")
+
+  # ----- descriptive statistics -----
+  descriptive_list[[dv]] <- df_sub %>%
+    group_by(Language, Condition) %>%
+    summarise(
+      Mean   = mean(Value,   na.rm = TRUE),
+      SD     = sd(Value,     na.rm = TRUE),
+      Median = median(Value, na.rm = TRUE),
+      MAD    = mad(Value,    constant = 1, na.rm = TRUE),
+      N      = n(),
+      .groups = "drop"
+    ) %>%
+    mutate(DV = dv) %>%
+    select(DV, everything())
+
+  # ----- omnibus ANOVA: Language x Condition -----
+  ez_out <- ezANOVA(
+    data     = df_sub,
+    dv       = Value,
+    wid      = Subject,
+    within   = .(Language, Condition),
+    type     = 3,
+    detailed = TRUE
+  )
+
+  tabs       <- rm_anova_tables(ez_out, n_subj)
+  anova_df   <- tabs$report %>% mutate(DV = dv) %>% select(DV, everything())
+  mauchly_df <- tabs$mauchly
+
+  anova_list[[dv]]           <- anova_df
+  all_corrections_list[[dv]] <- tabs$all_corrections %>%
+    mutate(DV = dv) %>% select(DV, everything())
+  if (!is.null(mauchly_df)) {
+    mauchly_omnibus_list[[dv]] <- mauchly_df %>%
+      mutate(DV = dv) %>% select(DV, everything())
+  }
+
+  # ----- interaction check (corrected p) -----
+  interaction_row <- anova_df[grepl("Language:Condition|Condition:Language",
+                                    anova_df$Effect, ignore.case = TRUE), ]
+  interaction_p   <- if (nrow(interaction_row) > 0) interaction_row$p_report[1] else NA_real_
+  interaction_sig <- !is.na(interaction_p) && interaction_p < 0.05
+
+  cat("  Language x Condition p (corrected):", round(interaction_p, 4), "->",
+      ifelse(interaction_sig,
+             "significant: simple main effects",
+             "not significant: marginal main-effect comparisons"), "\n")
+
+  # =====================================================
+  # Significant interaction: simple main effects
+  # =====================================================
+  if (interaction_sig) {
+
+    slice_ftest_rows   <- list()
+    slice_mauchly_rows <- list()
+    slice_pw_cond_rows <- list()
+    slice_pw_lang_rows <- list()
+
+    # --- Effect of CONDITION within each LANGUAGE ---
+    cat("  Simple main effects: Condition | Language\n")
+    for (lang in levels(df_sub$Language)) {
+      cat("    Language =", lang, "\n")
+
+      df_slice <- df_sub %>%
+        filter(Language == lang) %>%
+        mutate(Condition = droplevels(Condition))
+
+      slice_res <- run_slice_anova(
+        df_slice      = df_slice,
+        dv_label      = paste(dv, "| Language =", lang),
+        within_factor = "Condition"
+      )
+      if (is.null(slice_res)) next
+
+      slice_ftest_rows[[lang]] <- slice_res$anova %>%
+        filter(grepl("Condition", Effect, ignore.case = TRUE)) %>%
+        mutate(DV = dv, simple_factor = "Condition",
+               slice_factor = "Language", slice_level = lang) %>%
+        select(DV, simple_factor, slice_factor, slice_level, everything())
+
+      if (!is.null(slice_res$mauchly)) {
+        slice_mauchly_rows[[paste(lang, "Condition")]] <- slice_res$mauchly %>%
+          mutate(DV = dv, simple_factor = "Condition",
+                 slice_factor = "Language", slice_level = lang)
+      }
+
+      slice_pw_cond_rows[[lang]] <- bonferroni_pairwise(df_slice, "Condition") %>%
+        mutate(DV = dv, slice_factor = "Language", slice_level = lang) %>%
+        select(DV, slice_factor, slice_level, everything())
+    }
+
+    # --- Effect of LANGUAGE within each CONDITION ---
+    cat("  Simple main effects: Language | Condition\n")
+    for (cond in levels(df_sub$Condition)) {
+      cat("    Condition =", cond, "\n")
+
+      df_slice <- df_sub %>%
+        filter(Condition == cond) %>%
+        mutate(Language = droplevels(Language))
+
+      slice_res <- run_slice_anova(
+        df_slice      = df_slice,
+        dv_label      = paste(dv, "| Condition =", cond),
+        within_factor = "Language"
+      )
+      if (is.null(slice_res)) next
+
+      slice_ftest_rows[[paste("Lang_in", cond)]] <- slice_res$anova %>%
+        filter(grepl("Language", Effect, ignore.case = TRUE)) %>%
+        mutate(DV = dv, simple_factor = "Language",
+               slice_factor = "Condition", slice_level = cond) %>%
+        select(DV, simple_factor, slice_factor, slice_level, everything())
+
+      if (!is.null(slice_res$mauchly)) {
+        slice_mauchly_rows[[paste(cond, "Language")]] <- slice_res$mauchly %>%
+          mutate(DV = dv, simple_factor = "Language",
+                 slice_factor = "Condition", slice_level = cond)
+      }
+
+      slice_pw_lang_rows[[cond]] <- bonferroni_pairwise(df_slice, "Language") %>%
+        mutate(DV = dv, slice_factor = "Condition", slice_level = cond) %>%
+        select(DV, slice_factor, slice_level, everything())
+    }
+
+    simple_ftest_list[[dv]]         <- bind_rows(slice_ftest_rows)
+    simple_mauchly_list[[dv]]       <- bind_rows(slice_mauchly_rows)
+    simple_pairwise_cond_list[[dv]] <- bind_rows(slice_pw_cond_rows)
+    simple_pairwise_lang_list[[dv]] <- bind_rows(slice_pw_lang_rows)
+
+    # =====================================================
+    # Non-significant interaction: marginal main-effect comparisons
+    # =====================================================
+  } else {
+    main_pairwise_cond_list[[dv]] <- bonferroni_pairwise(df_sub, "Condition") %>%
+      mutate(DV = dv) %>% select(DV, everything())
+    main_pairwise_lang_list[[dv]] <- bonferroni_pairwise(df_sub, "Language") %>%
+      mutate(DV = dv) %>% select(DV, everything())
+  }
+}
+
+# ===============================
+# 7. SAVE OUTPUT FILES
+# ===============================
+# Omnibus ANOVA: every effect x correction row
+write_xlsx(bind_rows(all_corrections_list),
+           file.path(output_folder, "ANOVA_Omnibus_all_corrections.xlsx"))
+# Omnibus ANOVA: one row per effect, decision rule applied (corrected df and p_report)
+write_xlsx(bind_rows(anova_list),
+           file.path(output_folder, "ANOVA_Omnibus_corrected.xlsx"))
+write_xlsx(bind_rows(mauchly_omnibus_list),
+           file.path(output_folder, "Mauchly_Omnibus.xlsx"))
+write_xlsx(bind_rows(descriptive_list),
+           file.path(output_folder, "Descriptive_MeanSD_MedianMAD.xlsx"))
+
+if (length(simple_ftest_list) > 0) {
+  write_xlsx(bind_rows(simple_ftest_list),
+             file.path(output_folder, "Simple_MainEffect_Ftests_sphericity_corrected.xlsx"))
+  write_xlsx(bind_rows(simple_mauchly_list),
+             file.path(output_folder, "Simple_MainEffect_Mauchly_perSlice.xlsx"))
+  write_xlsx(bind_rows(simple_pairwise_cond_list),
+             file.path(output_folder, "Simple_Pairwise_Condition_withinLanguage.xlsx"))
+  write_xlsx(bind_rows(simple_pairwise_lang_list),
+             file.path(output_folder, "Simple_Pairwise_Language_withinCondition.xlsx"))
+}
+
+if (length(main_pairwise_cond_list) > 0) {
+  write_xlsx(bind_rows(main_pairwise_cond_list),
+             file.path(output_folder, "Main_Pairwise_Condition_marginal.xlsx"))
+  write_xlsx(bind_rows(main_pairwise_lang_list),
+             file.path(output_folder, "Main_Pairwise_Language_marginal.xlsx"))
+}
+
+# Record R and package versions so others can reproduce the environment
+writeLines(capture.output(sessionInfo()),
+           file.path(output_folder, "sessionInfo.txt"))
+
+# Relative path in the message, so no personal directory appears in shared output
+message("\nDONE. All outputs saved to: ", output_folder, "/")
